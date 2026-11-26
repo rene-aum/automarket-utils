@@ -382,6 +382,26 @@ def update_sheets_in_drive_folder_chunked(
                 delay *= backoff_factor
 
 
+def _escape_leading_apostrophes(dataframe):
+    """Return a copy with a leading ``'`` doubled in text cells.
+
+    Mirrors ``gspread_dataframe``'s default string escaping, so a value that
+    really starts with ``'`` is not read by Sheets as a text-escape prefix.
+    """
+    escaped = dataframe.copy()
+    for column in escaped.columns:
+        if escaped[column].dtype == object or str(escaped[column].dtype) in (
+            "string",
+            "str",
+        ):
+            escaped[column] = escaped[column].map(
+                lambda value: "'" + value
+                if isinstance(value, str) and value.startswith("'")
+                else value
+            )
+    return escaped
+
+
 def update_sheets_in_drive_folder_fast(
     gc,
     spreadsheet_id,
@@ -390,6 +410,7 @@ def update_sheets_in_drive_folder_fast(
     retries: int = 3,
     initial_delay: float = 2.0,
     backoff_factor: float = 2.0,
+    reset_number_formats: bool = True,
 ):
     """Write a DataFrame to a specific worksheet via the Sheets ``pasteData`` API.
 
@@ -418,13 +439,25 @@ def update_sheets_in_drive_folder_fast(
         Seconds to wait before the first retry.
     backoff_factor : float, default 2.0
         Multiplier applied to the delay after each failed attempt.
+    reset_number_formats : bool, default True
+        Reset existing number formats before pasting, as
+        :func:`update_sheets_in_drive_folder` does, so stale date, currency or
+        percentage formats do not alter how the new data is displayed.  Other
+        formatting is preserved.  Skipped when the worksheet is newly created.
 
     Returns
     -------
     int
         The ``sheetId`` of the written worksheet.
+
+    Notes
+    -----
+    Text cells starting with ``'`` get an extra leading ``'`` (like
+    ``gspread_dataframe``) so the first one is not consumed as Sheets' text
+    escape.  A missing worksheet is created; any other error is raised.
     """
-    csv_data = df_to_update.to_csv(index=False)
+    gspread_exceptions = _require_module("gspread.exceptions", "drive")
+    csv_data = _escape_leading_apostrophes(df_to_update).to_csv(index=False)
 
     def _retry(step, method, *args, **kwargs):
         attempt = 0
@@ -433,6 +466,8 @@ def update_sheets_in_drive_folder_fast(
             attempt += 1
             try:
                 return method(*args, **kwargs)
+            except gspread_exceptions.WorksheetNotFound:
+                raise
             except Exception as exc:
                 if attempt >= retries:
                     raise
@@ -446,10 +481,10 @@ def update_sheets_in_drive_folder_fast(
     spreadsheet = _retry("Open spreadsheet", gc.open_by_key, spreadsheet_id)
     spreadsheet_title = spreadsheet.title
 
+    created = False
     try:
         ws = _retry("Get worksheet", spreadsheet.worksheet, worksheet_name)
-        _retry("Clear worksheet", ws.clear)
-    except Exception:
+    except gspread_exceptions.WorksheetNotFound:
         ws = _retry(
             "Add worksheet",
             spreadsheet.add_worksheet,
@@ -457,27 +492,41 @@ def update_sheets_in_drive_folder_fast(
             rows=1,
             cols=1,
         )
+        created = True
+    if not created:
+        _retry("Clear worksheet", ws.clear)
+
+    requests = []
+    if reset_number_formats and not created:
+        requests.append(
+            {
+                "repeatCell": {
+                    "range": {"sheetId": ws.id},
+                    "cell": {"userEnteredFormat": {"numberFormat": {}}},
+                    "fields": "userEnteredFormat.numberFormat",
+                }
+            }
+        )
+    requests.append(
+        {
+            "pasteData": {
+                "coordinate": {
+                    "sheetId": ws.id,
+                    "rowIndex": 0,
+                    "columnIndex": 0,
+                },
+                "data": csv_data,
+                "type": "PASTE_NORMAL",
+                "delimiter": ",",
+            }
+        }
+    )
 
     _retry(
         "Paste data",
         gc.http_client.batch_update,
         spreadsheet_id,
-        {
-            "requests": [
-                {
-                    "pasteData": {
-                        "coordinate": {
-                            "sheetId": ws.id,
-                            "rowIndex": 0,
-                            "columnIndex": 0,
-                        },
-                        "data": csv_data,
-                        "type": "PASTE_NORMAL",
-                        "delimiter": ",",
-                    }
-                }
-            ]
-        },
+        {"requests": requests},
     )
 
     print(

@@ -8,6 +8,7 @@ from automarket_utils.drive import (
     get_last_modification_date_drive,
     read_from_google_sheets,
     update_sheets_in_drive_folder,
+    update_sheets_in_drive_folder_fast,
 )
 
 
@@ -165,3 +166,117 @@ def test_update_sheets_can_keep_existing_number_formats(monkeypatch):
     )
 
     assert client._spreadsheet.batch_requests == []
+
+
+class FakeFastWorksheet:
+    id = 7
+
+    def __init__(self):
+        self.cleared = False
+
+    def clear(self):
+        self.cleared = True
+
+
+class FakeFastSpreadsheet:
+    title = "Demo Sheet"
+
+    def __init__(self, existing=True):
+        self.ws = FakeFastWorksheet()
+        self.existing = existing
+        self.added = None
+
+    def worksheet(self, name):
+        if not self.existing:
+            import gspread
+
+            raise gspread.exceptions.WorksheetNotFound(name)
+        return self.ws
+
+    def add_worksheet(self, title, rows, cols):
+        self.added = title
+        return self.ws
+
+
+class FakeFastClient:
+    def __init__(self, existing=True):
+        self.spreadsheet = FakeFastSpreadsheet(existing)
+        self.calls = []
+        self.http_client = self
+
+    def open_by_key(self, spreadsheet_id):
+        return self.spreadsheet
+
+    def batch_update(self, spreadsheet_id, body):
+        self.calls.append(body)
+
+
+def test_update_sheets_fast_resets_formats_before_paste():
+    client = FakeFastClient()
+
+    sheet_id = update_sheets_in_drive_folder_fast(
+        client, "sheet-id", "Data", pd.DataFrame({"a": [1]})
+    )
+
+    assert sheet_id == 7
+    assert client.spreadsheet.ws.cleared
+    requests = client.calls[0]["requests"]
+    assert list(requests[0]) == ["repeatCell"]
+    assert requests[0]["repeatCell"]["fields"] == "userEnteredFormat.numberFormat"
+    assert list(requests[1]) == ["pasteData"]
+
+
+def test_update_sheets_fast_can_keep_formats():
+    client = FakeFastClient()
+
+    update_sheets_in_drive_folder_fast(
+        client,
+        "sheet-id",
+        "Data",
+        pd.DataFrame({"a": [1]}),
+        reset_number_formats=False,
+    )
+
+    assert [list(r)[0] for r in client.calls[0]["requests"]] == ["pasteData"]
+
+
+def test_update_sheets_fast_creates_missing_sheet_without_reset(capsys):
+    client = FakeFastClient(existing=False)
+
+    update_sheets_in_drive_folder_fast(
+        client, "sheet-id", "New", pd.DataFrame({"a": [1]})
+    )
+
+    assert client.spreadsheet.added == "New"
+    assert not client.spreadsheet.ws.cleared
+    assert [list(r)[0] for r in client.calls[0]["requests"]] == ["pasteData"]
+
+
+def test_update_sheets_fast_escapes_leading_apostrophe():
+    client = FakeFastClient()
+    dataframe = pd.DataFrame({"t": ["'abc", "ok", None], "n": [1, 2, 3]})
+
+    update_sheets_in_drive_folder_fast(client, "sheet-id", "Data", dataframe)
+
+    data = client.calls[0]["requests"][-1]["pasteData"]["data"]
+    assert "''abc" in data
+    assert dataframe["t"][0] == "'abc"
+
+
+def test_update_sheets_fast_propagates_non_missing_errors():
+    client = FakeFastClient()
+
+    def boom(name):
+        raise RuntimeError("quota")
+
+    client.spreadsheet.worksheet = boom
+
+    try:
+        update_sheets_in_drive_folder_fast(
+            client, "sheet-id", "Data", pd.DataFrame({"a": [1]}), retries=1
+        )
+    except RuntimeError as exc:
+        assert "quota" in str(exc)
+    else:
+        raise AssertionError("expected RuntimeError")
+    assert client.spreadsheet.added is None
