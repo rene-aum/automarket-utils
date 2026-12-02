@@ -8,6 +8,7 @@ from automarket_utils.drive import (
     get_last_modification_date_drive,
     read_from_google_sheets,
     update_sheets_in_drive_folder,
+    update_sheets_in_drive_folder_chunked,
     update_sheets_in_drive_folder_fast,
 )
 
@@ -280,3 +281,91 @@ def test_update_sheets_fast_propagates_non_missing_errors():
     else:
         raise AssertionError("expected RuntimeError")
     assert client.spreadsheet.added is None
+
+
+class FakeChunkedSheet(FakeUpdateSheet):
+    def __init__(self):
+        super().__init__()
+        self.events = []
+        self.updates = []
+
+    def clear(self):
+        super().clear()
+        self.events.append("clear")
+
+    def batch_update(self, body):
+        super().batch_update(body)
+        self.events.append("reset_formats")
+
+    def update(self, range_name, values, value_input_option):
+        self.updates.append((range_name, values, value_input_option))
+        self.events.append("update")
+
+
+class FakeChunkedClient:
+    def __init__(self):
+        self._spreadsheet = FakeChunkedSheet()
+
+    def open_by_key(self, spreadsheet_id):
+        return self._spreadsheet
+
+
+RESET_FORMATS_REQUEST = {
+    "requests": [
+        {
+            "repeatCell": {
+                "range": {"sheetId": 42},
+                "cell": {"userEnteredFormat": {"numberFormat": {}}},
+                "fields": "userEnteredFormat.numberFormat",
+            }
+        }
+    ]
+}
+
+
+def test_update_sheets_chunked_resets_formats_after_clear_and_before_writing():
+    client = FakeChunkedClient()
+    dataframe = pd.DataFrame({"quantity": [1, 2, 3]})
+
+    update_sheets_in_drive_folder_chunked(
+        client, "sheet-id", "Data", dataframe, chunk_size=2
+    )
+
+    sheet = client._spreadsheet
+    assert sheet.batch_requests == [RESET_FORMATS_REQUEST]
+    # clear -> reset formats -> header -> 2 chunks of data
+    assert sheet.events == ["clear", "reset_formats", "update", "update", "update"]
+    assert [call[2] for call in sheet.updates] == ["RAW", "RAW", "RAW"]
+
+
+def test_update_sheets_chunked_can_keep_existing_number_formats():
+    client = FakeChunkedClient()
+
+    update_sheets_in_drive_folder_chunked(
+        client,
+        "sheet-id",
+        "Data",
+        pd.DataFrame({"quantity": [1]}),
+        reset_number_formats=False,
+    )
+
+    sheet = client._spreadsheet
+    assert sheet.batch_requests == []
+    assert sheet.events == ["clear", "update", "update"]
+
+
+def test_update_sheets_chunked_does_not_reset_formats_without_clearing():
+    client = FakeChunkedClient()
+
+    update_sheets_in_drive_folder_chunked(
+        client,
+        "sheet-id",
+        "Data",
+        pd.DataFrame({"quantity": [1]}),
+        clear_first=False,
+    )
+
+    sheet = client._spreadsheet
+    assert not sheet.cleared
+    assert sheet.batch_requests == []
+

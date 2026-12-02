@@ -297,8 +297,17 @@ def update_sheets_in_drive_folder_chunked(
     backoff_factor: float = 2.0,
     clear_first: bool = True,
     include_header: bool = True,
+    reset_number_formats: bool = True,
 ):
-    """Update a Google Sheets worksheet with a DataFrame in row chunks."""
+    """Update a Google Sheets worksheet with a DataFrame in row chunks.
+
+    When the worksheet is cleared (``clear_first=True``), existing number
+    formats are reset by default, as :func:`update_sheets_in_drive_folder` and
+    :func:`update_sheets_in_drive_folder_fast` do, so stale date, currency or
+    percentage formats do not alter how the new data is displayed.  Other
+    formatting is preserved.  Set ``reset_number_formats=False`` to keep the
+    existing formats.  Nothing is reset when ``clear_first=False``.
+    """
     pd = importlib.import_module("pandas")
 
     spreadsheet = gc.open_by_key(spreadsheet_id)
@@ -306,6 +315,20 @@ def update_sheets_in_drive_folder_chunked(
 
     if clear_first:
         worksheet.clear()
+        if reset_number_formats:
+            spreadsheet.batch_update(
+                {
+                    "requests": [
+                        {
+                            "repeatCell": {
+                                "range": {"sheetId": worksheet.id},
+                                "cell": {"userEnteredFormat": {"numberFormat": {}}},
+                                "fields": "userEnteredFormat.numberFormat",
+                            }
+                        }
+                    ]
+                }
+            )
 
     n_rows, n_cols = df_to_update.shape
     total_rows_to_write = n_rows + 1 if include_header else n_rows
