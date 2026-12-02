@@ -335,7 +335,8 @@ def test_update_sheets_chunked_resets_formats_after_clear_and_before_writing():
     assert sheet.batch_requests == [RESET_FORMATS_REQUEST]
     # clear -> reset formats -> header -> 2 chunks of data
     assert sheet.events == ["clear", "reset_formats", "update", "update", "update"]
-    assert [call[2] for call in sheet.updates] == ["RAW", "RAW", "RAW"]
+    # default: USER_ENTERED, like the normal and fast writers
+    assert [call[2] for call in sheet.updates] == ["USER_ENTERED"] * 3
 
 
 def test_update_sheets_chunked_can_keep_existing_number_formats():
@@ -368,4 +369,75 @@ def test_update_sheets_chunked_does_not_reset_formats_without_clearing():
     sheet = client._spreadsheet
     assert not sheet.cleared
     assert sheet.batch_requests == []
+
+
+def test_update_sheets_chunked_writes_user_entered_by_default_so_dates_are_real_dates():
+    client = FakeChunkedClient()
+    dataframe = pd.DataFrame({"fecha": ["2026-12-01", "2026-12-02"], "n": [1, 2]})
+
+    update_sheets_in_drive_folder_chunked(client, "sheet-id", "Data", dataframe)
+
+    sheet = client._spreadsheet
+    assert {call[2] for call in sheet.updates} == {"USER_ENTERED"}
+    header, data = sheet.updates
+    assert header[1] == [["fecha", "n"]]
+    assert data[1] == [["2026-12-01", 1], ["2026-12-02", 2]]
+
+
+def test_update_sheets_chunked_can_write_raw():
+    client = FakeChunkedClient()
+
+    update_sheets_in_drive_folder_chunked(
+        client,
+        "sheet-id",
+        "Data",
+        pd.DataFrame({"fecha": ["2026-12-01"]}),
+        value_input_option="RAW",
+    )
+
+    assert {call[2] for call in client._spreadsheet.updates} == {"RAW"}
+
+
+def test_update_sheets_chunked_escapes_leading_apostrophe_when_user_entered():
+    client = FakeChunkedClient()
+    dataframe = pd.DataFrame({"texto": ["'abc", "normal"]})
+
+    update_sheets_in_drive_folder_chunked(client, "sheet-id", "Data", dataframe)
+
+    data = client._spreadsheet.updates[1][1]
+    assert data == [["''abc"], ["normal"]]
+    # the caller's DataFrame is not modified
+    assert dataframe["texto"].tolist() == ["'abc", "normal"]
+
+
+def test_update_sheets_chunked_keeps_leading_apostrophe_untouched_when_raw():
+    client = FakeChunkedClient()
+
+    update_sheets_in_drive_folder_chunked(
+        client,
+        "sheet-id",
+        "Data",
+        pd.DataFrame({"texto": ["'abc"]}),
+        value_input_option="RAW",
+    )
+
+    assert client._spreadsheet.updates[1][1] == [["'abc"]]
+
+
+def test_update_sheets_chunked_rejects_unknown_value_input_option():
+    client = FakeChunkedClient()
+
+    try:
+        update_sheets_in_drive_folder_chunked(
+            client,
+            "sheet-id",
+            "Data",
+            pd.DataFrame({"a": [1]}),
+            value_input_option="OTRO",
+        )
+    except ValueError as error:
+        assert "OTRO" in str(error)
+    else:
+        raise AssertionError("expected ValueError")
+    assert client._spreadsheet.events == []
 

@@ -298,6 +298,7 @@ def update_sheets_in_drive_folder_chunked(
     clear_first: bool = True,
     include_header: bool = True,
     reset_number_formats: bool = True,
+    value_input_option: str = "USER_ENTERED",
 ):
     """Update a Google Sheets worksheet with a DataFrame in row chunks.
 
@@ -307,8 +308,22 @@ def update_sheets_in_drive_folder_chunked(
     percentage formats do not alter how the new data is displayed.  Other
     formatting is preserved.  Set ``reset_number_formats=False`` to keep the
     existing formats.  Nothing is reset when ``clear_first=False``.
+
+    ``value_input_option`` controls how Sheets reads the values.  The default,
+    ``"USER_ENTERED"``, behaves like :func:`update_sheets_in_drive_folder` and
+    :func:`update_sheets_in_drive_folder_fast`: dates and numbers written as
+    text become real dates and numbers, and a text cell starting with ``'``
+    gets an extra leading ``'`` (like ``gspread_dataframe``) so the first one
+    is not consumed as Sheets' text escape.  Use ``"RAW"`` to store every
+    value exactly as given (date-like strings stay as text).
     """
+    if value_input_option not in ("RAW", "USER_ENTERED"):
+        raise ValueError(
+            f"value_input_option must be 'RAW' or 'USER_ENTERED', got {value_input_option!r}"
+        )
     pd = importlib.import_module("pandas")
+    if value_input_option == "USER_ENTERED":
+        df_to_update = _escape_leading_apostrophes(df_to_update)
 
     spreadsheet = gc.open_by_key(spreadsheet_id)
     worksheet = spreadsheet.worksheet(worksheet_name)
@@ -353,7 +368,7 @@ def update_sheets_in_drive_folder_chunked(
         worksheet.update(
             range_name=header_range,
             values=header_values,
-            value_input_option="RAW",
+            value_input_option=value_input_option,
         )
         start_row = 2
 
@@ -379,7 +394,7 @@ def update_sheets_in_drive_folder_chunked(
                 worksheet.update(
                     range_name=range_name,
                     values=values,
-                    value_input_option="RAW",
+                    value_input_option=value_input_option,
                 )
                 print(
                     f"[chunk {chunk_idx + 1}/{n_chunks}] "
