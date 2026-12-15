@@ -2,7 +2,7 @@
 
 from importlib import import_module
 
-__version__ = "0.1.0"
+__version__ = "0.3.3"
 
 _EXPORTS = {
     "AWSToolbox": "automarket_utils.aws",

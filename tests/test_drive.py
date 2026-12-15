@@ -288,6 +288,18 @@ class FakeChunkedSheet(FakeUpdateSheet):
         super().__init__()
         self.events = []
         self.updates = []
+        self.row_count = 1000
+        self.col_count = 26
+        self.resizes = []
+        self.other_sheets = []
+
+    def worksheets(self):
+        return [self, *self.other_sheets]
+
+    def resize(self, rows, cols):
+        self.resizes.append((rows, cols))
+        self.row_count, self.col_count = rows, cols
+        self.events.append("resize")
 
     def clear(self):
         super().clear()
@@ -441,3 +453,95 @@ def test_update_sheets_chunked_rejects_unknown_value_input_option():
         raise AssertionError("expected ValueError")
     assert client._spreadsheet.events == []
 
+
+
+class FakeOtherSheet:
+    def __init__(self, rows, cols, sheet_id=7):
+        self.row_count = rows
+        self.col_count = cols
+        self.id = sheet_id
+
+
+def test_update_sheets_chunked_does_not_resize_when_df_fits(capsys):
+    client = FakeChunkedClient()
+    dataframe = pd.DataFrame({"a": [1, 2, 3]})
+
+    update_sheets_in_drive_folder_chunked(client, "sheet-id", "Data", dataframe)
+
+    assert client._spreadsheet.resizes == []
+    assert "Resized" not in capsys.readouterr().out
+
+
+def test_update_sheets_chunked_grows_rows_when_df_needs_more(capsys):
+    client = FakeChunkedClient()
+    client._spreadsheet.row_count = 3
+    dataframe = pd.DataFrame({"a": [1, 2, 3, 4, 5]})
+
+    update_sheets_in_drive_folder_chunked(client, "sheet-id", "Data", dataframe)
+
+    sheet = client._spreadsheet
+    # 5 data rows + header = 6 rows; columns untouched
+    assert sheet.resizes == [(6, 26)]
+    # resize happens after clear/reset and before the first write
+    assert sheet.events[:3] == ["clear", "reset_formats", "resize"]
+    assert "Resized" in capsys.readouterr().out
+
+
+def test_update_sheets_chunked_grows_columns_when_df_needs_more():
+    client = FakeChunkedClient()
+    client._spreadsheet.col_count = 2
+    dataframe = pd.DataFrame({"a": [1], "b": [2], "c": [3], "d": [4]})
+
+    update_sheets_in_drive_folder_chunked(client, "sheet-id", "Data", dataframe)
+
+    assert client._spreadsheet.resizes == [(1000, 4)]
+
+
+def test_update_sheets_chunked_never_shrinks_the_grid():
+    client = FakeChunkedClient()
+    client._spreadsheet.row_count = 10
+    client._spreadsheet.col_count = 2
+    # needs more rows but fewer columns than the sheet already has
+    dataframe = pd.DataFrame({"a": range(20)})
+
+    update_sheets_in_drive_folder_chunked(client, "sheet-id", "Data", dataframe)
+
+    assert client._spreadsheet.resizes == [(21, 2)]
+
+
+def test_update_sheets_chunked_auto_resize_can_be_disabled():
+    client = FakeChunkedClient()
+    client._spreadsheet.row_count = 3
+    dataframe = pd.DataFrame({"a": [1, 2, 3, 4, 5]})
+
+    update_sheets_in_drive_folder_chunked(
+        client, "sheet-id", "Data", dataframe, auto_resize=False
+    )
+
+    assert client._spreadsheet.resizes == []
+
+
+def test_update_sheets_chunked_warns_when_resize_exceeds_cell_limit(capsys):
+    client = FakeChunkedClient()
+    sheet = client._spreadsheet
+    sheet.row_count = 1
+    sheet.other_sheets = [FakeOtherSheet(rows=400_000, cols=24)]  # 9.6M cells
+    dataframe = pd.DataFrame({"a": range(100_000), "b": 1, "c": 2, "d": 3})
+
+    update_sheets_in_drive_folder_chunked(client, "sheet-id", "Data", dataframe)
+
+    out = capsys.readouterr().out
+    assert "WARNING: spreadsheet would go from" in out
+    # the warning never blocks the write nor the resize
+    assert sheet.resizes
+    assert sheet.updates
+
+
+def test_update_sheets_chunked_no_warning_when_under_cell_limit(capsys):
+    client = FakeChunkedClient()
+    client._spreadsheet.row_count = 3
+    dataframe = pd.DataFrame({"a": [1, 2, 3, 4, 5]})
+
+    update_sheets_in_drive_folder_chunked(client, "sheet-id", "Data", dataframe)
+
+    assert "WARNING" not in capsys.readouterr().out
