@@ -11,6 +11,11 @@ from zoneinfo import ZoneInfo
 
 MEXICO_TZ = "America/Mexico_City"
 
+# Google Sheets limits (grid cells across every tab of a spreadsheet, and
+# columns per tab).  Only used to print a warning, never to block a write.
+_SHEETS_MAX_CELLS = 10_000_000
+_SHEETS_MAX_COLUMNS = 18_278
+
 
 def _require_module(module_name, extra_name):
     try:
@@ -286,6 +291,56 @@ def send_google_chat_notification(webhook_url: str, msg: str):
         print(f"Error en la función: {e}")
 
 
+def _check_sheet_cell_limit(spreadsheet, worksheet, new_rows, new_cols):
+    """Print a warning if resizing ``worksheet`` would exceed Sheets' limits.
+
+    The ~10 million cell limit counts the grid cells of every tab in the
+    spreadsheet, not only the filled ones.  This is an estimate: it only
+    prints and never raises or blocks, so the write itself is not affected.
+    """
+    if new_cols > _SHEETS_MAX_COLUMNS:
+        print(
+            f"WARNING: worksheet would have {new_cols:,} columns "
+            f"(limit {_SHEETS_MAX_COLUMNS:,}). The write may fail."
+        )
+    try:
+        other_cells = sum(
+            ws.row_count * ws.col_count
+            for ws in spreadsheet.worksheets()
+            if ws.id != worksheet.id
+        )
+    except Exception as exc:
+        print(f"Could not check the spreadsheet cell limit: {exc}")
+        return
+    current_total = other_cells + worksheet.row_count * worksheet.col_count
+    projected_total = other_cells + new_rows * new_cols
+    if projected_total > _SHEETS_MAX_CELLS:
+        print(
+            f"WARNING: spreadsheet would go from {current_total:,} to "
+            f"{projected_total:,} cells (limit ~{_SHEETS_MAX_CELLS:,}). "
+            "The write may fail."
+        )
+
+
+def _ensure_worksheet_size(spreadsheet, worksheet, needed_rows, needed_cols):
+    """Grow ``worksheet`` so it has at least the given rows and columns.
+
+    Never shrinks the grid.  Returns ``True`` if the worksheet was resized.
+    """
+    current_rows, current_cols = worksheet.row_count, worksheet.col_count
+    new_rows = max(current_rows, needed_rows)
+    new_cols = max(current_cols, needed_cols)
+    if (new_rows, new_cols) == (current_rows, current_cols):
+        return False
+    _check_sheet_cell_limit(spreadsheet, worksheet, new_rows, new_cols)
+    worksheet.resize(rows=new_rows, cols=new_cols)
+    print(
+        f"Resized worksheet {worksheet.title!r} from "
+        f"{current_rows}x{current_cols} to {new_rows}x{new_cols}."
+    )
+    return True
+
+
 def update_sheets_in_drive_folder_chunked(
     gc,
     spreadsheet_id,
@@ -299,8 +354,14 @@ def update_sheets_in_drive_folder_chunked(
     include_header: bool = True,
     reset_number_formats: bool = True,
     value_input_option: str = "USER_ENTERED",
+    auto_resize: bool = True,
 ):
     """Update a Google Sheets worksheet with a DataFrame in row chunks.
+
+    With ``auto_resize=True`` (default) the worksheet grid is grown, never
+    shrunk, when the DataFrame needs more rows or columns than the sheet has,
+    so the write does not fail with an out-of-grid range.  A warning is
+    printed if the resize would exceed Sheets' ~10 million cell limit.
 
     When the worksheet is cleared (``clear_first=True``), existing number
     formats are reset by default, as :func:`update_sheets_in_drive_folder` and
@@ -351,6 +412,9 @@ def update_sheets_in_drive_folder_chunked(
     if total_rows_to_write == 0:
         print(f"Sheet {spreadsheet_id!r} - {worksheet_name!r}: nothing to write.")
         return
+
+    if auto_resize and n_cols > 0:
+        _ensure_worksheet_size(spreadsheet, worksheet, total_rows_to_write, n_cols)
 
     def _colnum_to_a1(col_num: int) -> str:
         result = ""
